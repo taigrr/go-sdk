@@ -7,10 +7,10 @@
 | mcp/client.go | JsonrpcConn (ClientSession.Close -> conn.Close); subscription listen goroutines not modelled |
 | mcp/server.go | JsonrpcConn (ServerSession.Close -> conn.Close, parked handler); listenIDs cancel and broadcast WaitGroup not modelled |
 | mcp/cmd.go | none: pipeRWC.Close is sequential wait/SIGTERM/SIGKILL with timeouts; only blocks inside conn closer, covered as "closer unblocks I/O" |
-| mcp/streamable.go | none: reviewed handleSSE/processStream/connectSSE/Close by hand; every send on c.incoming selects on c.done, retries bounded by maxRetries; not modelled (time budget) |
+| mcp/streamable.go | StreamableResume (client handleSSE/processStream/connectSSE/Close, failConnection; server servePOST/serveGET/acquireStream/deliverLocked/Write/Close, DELETE). Concurrent POSTs on one session: hand-reviewed only (requestStreams dup check and c.streams under c.mu, per-stream s.mu serialises deliver vs replay); session idle timer (sessionInfo.startPOST/endPOST) and keepAlive goroutine not modelled |
+| mcp/event.go | StreamableResume (MemoryEventStore Append/After index semantics); purge not modelled |
 | mcp/sse.go | none: legacy SSE transport, not used by Crush's main path; not modelled |
 | mcp/shared.go | none: WaitGroup fan-out for notifications, joins before return |
-| mcp/event.go | none: mutex-protected in-memory event store, no blocking |
 | mcp/logging.go | none: mutex-guarded logger state |
 | mcp/mrtr.go | none: mutex-guarded map |
 | mcp/cache.go, mcp/schema_cache.go | none: mutex/sync.Map caches |
