@@ -664,6 +664,95 @@ func testClientReplay(t *testing.T, test clientReplayTest) {
 	}
 }
 
+// failingAppendStore is an EventStore whose Append fails for data containing
+// failOn.
+type failingAppendStore struct {
+	*MemoryEventStore
+	failOn string
+}
+
+func (s *failingAppendStore) Append(ctx context.Context, sessionID, streamID string, data []byte) error {
+	if bytes.Contains(data, []byte(s.failOn)) {
+		return errors.New("append failed")
+	}
+	return s.MemoryEventStore.Append(ctx, sessionID, streamID, data)
+}
+
+// TestClientReplayAfterAppendFailure checks that an event the store failed to
+// append does not shift the IDs of later events, so that a resumption replays
+// every stored event.
+func TestClientReplayAfterAppendFailure(t *testing.T) {
+	notifications := make(chan string, 10)
+	server := NewServer(testImpl, nil)
+	sent := make(chan struct{})
+	proxyClosed := make(chan struct{})
+	AddTool(server, &Tool{Name: "tool", InputSchema: &jsonschema.Schema{Type: "object"}},
+		func(ctx context.Context, req *CallToolRequest, args map[string]any) (*CallToolResult, any, error) {
+			req.Session.NotifyProgress(ctx, &ProgressNotificationParams{Message: "unstored"})
+			close(sent)
+			<-proxyClosed
+			req.Session.NotifyProgress(ctx, &ProgressNotificationParams{Message: "stored"})
+			return new(CallToolResult), nil, nil
+		})
+
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
+		EventStore: &failingAppendStore{MemoryEventStore: NewMemoryEventStore(nil), failOn: "unstored"},
+	})
+	realServer := httptest.NewServer(mustNotPanic(t, handler))
+	t.Cleanup(func() {
+		realServer.Close()
+		handler.closeAll()
+	})
+	realServerURL, err := url.Parse(realServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyHandler := httputil.NewSingleHostReverseProxy(realServerURL)
+	proxy := httptest.NewServer(proxyHandler)
+	proxyAddr := proxy.Listener.Addr().String()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := NewClient(testImpl, &ClientOptions{
+		ProgressNotificationHandler: func(ctx context.Context, req *ProgressNotificationClientRequest) {
+			notifications <- req.Params.Message
+		},
+	})
+	cs, err := client.Connect(ctx, &StreamableClientTransport{Endpoint: proxy.URL}, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cs.Close() })
+
+	callErr := make(chan error, 1)
+	go func() {
+		_, err := cs.CallTool(ctx, &CallToolParams{Name: "tool"})
+		callErr <- err
+	}()
+	<-sent
+	if got := readNotifications(t, ctx, notifications, 1); got[0] != "unstored" {
+		t.Fatalf("first notification = %q, want %q", got[0], "unstored")
+	}
+
+	proxy.CloseClientConnections()
+	proxy.Close()
+	close(proxyClosed)
+	listener, err := net.Listen("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restartedProxy := &http.Server{Handler: proxyHandler}
+	go restartedProxy.Serve(listener)
+	t.Cleanup(func() { restartedProxy.Close() })
+
+	if err := <-callErr; err != nil {
+		t.Fatalf("CallTool() = %v, want nil", err)
+	}
+	if got := readNotifications(t, ctx, notifications, 1); got[0] != "stored" {
+		t.Fatalf("replayed notification = %q, want %q", got[0], "stored")
+	}
+}
+
 func TestStreamableServerDisconnect(t *testing.T) {
 	server := NewServer(testImpl, nil)
 
