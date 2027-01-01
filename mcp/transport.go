@@ -895,7 +895,7 @@ func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 					return err
 				}
 				data = append(data, '\n')
-				_, err = t.rwc.Write(data)
+				err = t.writeData(ctx, data)
 				return err
 			}
 			return nil
@@ -909,7 +909,7 @@ func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 				return err
 			}
 			data = append(data, '\n')
-			_, err = t.rwc.Write(data)
+			err = t.writeData(ctx, data)
 			return err
 		}
 		return nil
@@ -919,7 +919,19 @@ func (t *ioConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 		return fmt.Errorf("marshaling message: %v", err)
 	}
 	data = append(data, '\n') // newline delimited
-	_, err = t.rwc.Write(data)
+	err = t.writeData(ctx, data)
+	return err
+}
+
+// writeData writes data to the underlying stream. If ctx is done before the
+// write completes, it closes the connection to unblock the write, since a
+// partially written message cannot be withdrawn.
+func (t *ioConn) writeData(ctx context.Context, data []byte) error {
+	stop := context.AfterFunc(ctx, func() { t.Close() })
+	_, err := t.rwc.Write(data)
+	if !stop() && err != nil {
+		return ctx.Err()
+	}
 	return err
 }
 

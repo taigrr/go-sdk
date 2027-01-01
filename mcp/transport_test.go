@@ -1023,6 +1023,30 @@ func TestIOConnCanceledQueuedWrite(t *testing.T) {
 	})
 }
 
+// TestIOConnCanceledActiveWrite checks that a Write canceled while its message
+// is being written returns, closing the connection since a partially written
+// message cannot be withdrawn.
+func TestIOConnCanceledActiveWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := net.Pipe()
+		conn := newIOConn(local)
+		defer conn.Close()
+		defer peer.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := make(chan error, 1)
+		go func() { errc <- conn.Write(ctx, &jsonrpc.Request{Method: "blocked"}) }()
+		synctest.Wait()
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Write() = %v, want %v", err, context.Canceled)
+		}
+		if err := conn.Write(context.Background(), &jsonrpc.Request{Method: "after"}); err == nil {
+			t.Fatal("Write() after a canceled write succeeded, want an error from the closed connection")
+		}
+	})
+}
+
 // TestIOConnDuplicateInFlightRequestID verifies that reusing an in-flight
 // request ID on an ioConn transport returns a -32600 JSON-RPC error with the
 // ID omitted, and that an SDK reader decodes it without disrupting the
