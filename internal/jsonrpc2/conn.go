@@ -41,6 +41,10 @@ type Connection struct {
 	onInternalError      func(error)
 	onResponseWriteError func(*Request, error)
 	onDone               func()
+
+	// cancelRequests cancels the context of every incoming request.
+	// It is set before the reader starts and never changes.
+	cancelRequests context.CancelCauseFunc
 }
 
 // inFlightState records the state of the incoming and outgoing calls on a
@@ -257,9 +261,15 @@ func (c *Connection) start(ctx context.Context, reader Reader, preempter Preempt
 		default:
 		}
 
+		// Incoming requests, notifications included, are derived from reqCtx so
+		// that they can all be cancelled when the reader stops or the
+		// connection is closed.
+		reqCtx, cancelRequests := context.WithCancelCause(ctx)
+		c.cancelRequests = cancelRequests
+
 		// The goroutine started here will continue until the underlying stream is closed.
 		s.reading = true
-		go c.readIncoming(ctx, reader, preempter)
+		go c.readIncoming(ctx, reqCtx, reader, preempter)
 	})
 }
 
@@ -524,8 +534,9 @@ func (c *Connection) wait(fromWait bool) error {
 	return err
 }
 
-// Close stops accepting new requests, waits for in-flight requests and enqueued
-// Handle calls to complete, and then closes the underlying stream.
+// Close stops accepting new requests, cancels the contexts of in-flight
+// requests and enqueued Handle calls, waits for them to complete, and then
+// closes the underlying stream.
 //
 // After the start of a Close, notification requests (that lack IDs and do not
 // receive responses) will continue to be passed to the Preempter, but calls
@@ -535,15 +546,17 @@ func (c *Connection) Close() error {
 	// Stop handling new requests, and interrupt the reader (by closing the
 	// connection) as soon as the active requests finish.
 	c.updateInFlight(func(s *inFlightState) { s.connClosing = true })
+	// A handler that waits for its context would otherwise keep Close waiting
+	// forever.
+	if c.cancelRequests != nil {
+		c.cancelRequests(ErrConnClosing)
+	}
 	return c.wait(false)
 }
 
 // readIncoming collects inbound messages from the reader and delivers them, either responding
 // to outgoing calls or feeding requests to the queue.
-func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter Preempter) {
-	// Incoming requests, notifications included, are derived from reqCtx so
-	// that they can all be cancelled when the reader stops.
-	reqCtx, cancelRequests := context.WithCancelCause(ctx)
+func (c *Connection) readIncoming(ctx, reqCtx context.Context, reader Reader, preempter Preempter) {
 	var err error
 	for {
 		var msg Message
@@ -587,7 +600,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 		// response either, so parked handlers have nothing useful left to do.
 		// The cause is the read error, typically io.EOF from the peer
 		// disconnecting.
-		cancelRequests(err)
+		c.cancelRequests(err)
 	})
 }
 

@@ -4759,6 +4759,37 @@ func TestServerSessionCloseWithActiveListen(t *testing.T) {
 	}
 }
 
+func TestServerSessionCloseWithParkedHandler(t *testing.T) {
+	entered := make(chan struct{})
+	handlerDone := make(chan struct{})
+	cs, ss, _ := basicConnection(t, func(s *Server) {
+		AddTool(s, &Tool{Name: "park"}, func(ctx context.Context, req *CallToolRequest, args any) (*CallToolResult, any, error) {
+			defer close(handlerDone)
+			close(entered)
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		})
+	})
+	go cs.CallTool(context.Background(), &CallToolParams{Name: "park"})
+	<-entered
+
+	closed := make(chan struct{})
+	go func() {
+		ss.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServerSession.Close did not return while a handler waited for its context")
+	}
+	select {
+	case <-handlerDone:
+	default:
+		t.Fatal("ServerSession.Close returned before the handler returned")
+	}
+}
+
 // listenIDsCount reports how many request IDs are currently recorded in the
 // session's listenIDs set.
 func listenIDsCount(ss *ServerSession) int {
