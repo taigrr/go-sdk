@@ -2594,6 +2594,22 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		return fmt.Errorf("%s: %v", requestSummary, err)
 	}
 
+	// The response, and for a call the stream that carries its result, is
+	// read with ctx, which Close does not cancel. Also cancel ctx when the
+	// connection closes, so that nothing outlives Close.
+	ctx, cancel := context.WithCancel(ctx)
+	stopCancel := context.AfterFunc(c.ctx, cancel)
+	release := func() {
+		stopCancel()
+		cancel()
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
+
 	doRequest := func() (*http.Request, *http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(data))
 		if err != nil {
@@ -2716,7 +2732,11 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	contentType := baseMediaType(resp.Header.Get("Content-Type"))
 	switch contentType {
 	case "application/json":
-		go c.handleJSON(ctx, requestSummary, resp, forCall)
+		handedOff = true
+		go func() {
+			defer release()
+			c.handleJSON(ctx, requestSummary, resp, forCall)
+		}()
 
 	case "text/event-stream":
 		var forCall *jsonrpc.Request
@@ -2727,7 +2747,11 @@ func (c *streamableClientConn) Write(ctx context.Context, msg jsonrpc.Message) e
 		// therefore is already cancelled when the JSON-RPC request is cancelled
 		// (or rather, context cancellation is what *triggers* JSON-RPC
 		// cancellation)
-		go c.handleSSE(ctx, requestSummary, resp, forCall)
+		handedOff = true
+		go func() {
+			defer release()
+			c.handleSSE(ctx, requestSummary, resp, forCall)
+		}()
 
 	default:
 		resp.Body.Close()

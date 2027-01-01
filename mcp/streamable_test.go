@@ -664,6 +664,106 @@ func testClientReplay(t *testing.T, test clientReplayTest) {
 	}
 }
 
+// trackingTransport is an http.RoundTripper that fails DELETE requests, and
+// GET requests once failGET is set, and records whether the last SSE response
+// body to a POST was closed.
+type trackingTransport struct {
+	failGET atomic.Bool
+	mu      sync.Mutex
+	last    *trackedBody
+}
+
+type trackedBody struct {
+	io.ReadCloser
+	closed atomic.Bool
+}
+
+func (b *trackedBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
+}
+
+func (tt *trackingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodDelete || (req.Method == http.MethodGet && tt.failGET.Load()) {
+		return nil, fmt.Errorf("%s failed", req.Method)
+	}
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil || req.Method != http.MethodPost || baseMediaType(resp.Header.Get("Content-Type")) != "text/event-stream" {
+		return resp, err
+	}
+	body := &trackedBody{ReadCloser: resp.Body}
+	resp.Body = body
+	tt.mu.Lock()
+	tt.last = body
+	tt.mu.Unlock()
+	return resp, nil
+}
+
+// TestClientCloseStopsCallStream checks that a call's SSE stream does not
+// outlive ClientSession.Close when the DELETE does not reach the server.
+func TestClientCloseStopsCallStream(t *testing.T) {
+	server := NewServer(testImpl, nil)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	server.AddTool(&Tool{Name: "hang", InputSchema: map[string]any{"type": "object"}},
+		func(ctx context.Context, req *CallToolRequest) (*CallToolResult, error) {
+			req.Session.NotifyProgress(ctx, &ProgressNotificationParams{ProgressToken: "p", Message: "started"})
+			close(entered)
+			<-release
+			return new(CallToolResult), nil
+		})
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, nil)
+	httpServer := httptest.NewServer(mustNotPanic(t, handler))
+	t.Cleanup(func() {
+		httpServer.Close()
+		handler.closeAll()
+	})
+
+	transport := &trackingTransport{}
+	progressed := make(chan struct{}, 1)
+	client := NewClient(testImpl, &ClientOptions{
+		ProgressNotificationHandler: func(context.Context, *ProgressNotificationClientRequest) {
+			progressed <- struct{}{}
+		},
+	})
+	cs, err := client.Connect(context.Background(), &StreamableClientTransport{
+		Endpoint:   httpServer.URL,
+		HTTPClient: &http.Client{Transport: transport},
+		MaxRetries: 1,
+	}, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callErr := make(chan error, 1)
+	go func() {
+		_, err := cs.CallTool(context.Background(), &CallToolParams{Name: "hang"})
+		callErr <- err
+	}()
+	<-entered
+	<-progressed
+	transport.mu.Lock()
+	body := transport.last
+	transport.mu.Unlock()
+	if body == nil {
+		t.Fatal("no SSE response to the call")
+	}
+
+	transport.failGET.Store(true)
+	cs.mcpConn.(*streamableClientConn).failConnection(errors.New("another stream failed"))
+	<-callErr
+	cs.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !body.closed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the call's SSE response is still open after ClientSession.Close")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestStreamableServerDisconnect(t *testing.T) {
 	server := NewServer(testImpl, nil)
 
