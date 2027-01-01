@@ -664,6 +664,107 @@ func testClientReplay(t *testing.T, test clientReplayTest) {
 	}
 }
 
+// droppingTransport is an http.RoundTripper whose drop method makes reads of
+// the last SSE response body fail, as after a network drop the server has not
+// noticed yet: the server's end of the connection stays open.
+type droppingTransport struct {
+	mu   sync.Mutex
+	last *io.PipeWriter
+}
+
+func (d *droppingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil || req.Method != http.MethodPost || baseMediaType(resp.Header.Get("Content-Type")) != "text/event-stream" {
+		return resp, err
+	}
+	pr, pw := io.Pipe()
+	body := resp.Body
+	go func() {
+		_, err := io.Copy(pw, body)
+		pw.CloseWithError(err)
+		body.Close()
+	}()
+	resp.Body = pr
+	d.mu.Lock()
+	d.last = pw
+	d.mu.Unlock()
+	return resp, nil
+}
+
+func (d *droppingTransport) drop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.last.CloseWithError(errors.New("network drop"))
+}
+
+// TestClientResumeBeforeServerNoticesDrop checks that a client can resume a
+// call's stream while the server still holds the request that lost its
+// connection.
+func TestClientResumeBeforeServerNoticesDrop(t *testing.T) {
+	old := reconnectInitialDelay.Load()
+	reconnectInitialDelay.Store(int64(time.Millisecond))
+	t.Cleanup(func() { reconnectInitialDelay.Store(old) })
+
+	server := NewServer(testImpl, nil)
+	sent := make(chan struct{})
+	release := make(chan struct{})
+	AddTool(server, &Tool{Name: "tool", InputSchema: &jsonschema.Schema{Type: "object"}},
+		func(ctx context.Context, req *CallToolRequest, args map[string]any) (*CallToolResult, any, error) {
+			req.Session.NotifyProgress(ctx, &ProgressNotificationParams{Message: "before"})
+			close(sent)
+			<-release
+			req.Session.NotifyProgress(ctx, &ProgressNotificationParams{Message: "after"})
+			return new(CallToolResult), nil, nil
+		})
+	handler := NewStreamableHTTPHandler(func(*http.Request) *Server { return server }, &StreamableHTTPOptions{
+		EventStore: NewMemoryEventStore(nil),
+	})
+	httpServer := httptest.NewServer(mustNotPanic(t, handler))
+	t.Cleanup(func() {
+		httpServer.Close()
+		handler.closeAll()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	notifications := make(chan string, 10)
+	client := NewClient(testImpl, &ClientOptions{
+		ProgressNotificationHandler: func(ctx context.Context, req *ProgressNotificationClientRequest) {
+			notifications <- req.Params.Message
+		},
+	})
+	transport := &droppingTransport{}
+	cs, err := client.Connect(ctx, &StreamableClientTransport{
+		Endpoint:   httpServer.URL,
+		HTTPClient: &http.Client{Transport: transport},
+	}, &ClientSessionOptions{ProtocolVersion: protocolVersion20251125})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cs.Close() })
+
+	callErr := make(chan error, 1)
+	go func() {
+		_, err := cs.CallTool(ctx, &CallToolParams{Name: "tool"})
+		callErr <- err
+	}()
+	<-sent
+	if got := readNotifications(t, ctx, notifications, 1); got[0] != "before" {
+		t.Fatalf("first notification = %q, want %q", got[0], "before")
+	}
+
+	transport.drop()
+	time.Sleep(100 * time.Millisecond) // let the client resume
+	close(release)
+
+	if err := <-callErr; err != nil {
+		t.Fatalf("CallTool() = %v, want nil", err)
+	}
+	if got := readNotifications(t, ctx, notifications, 1); got[0] != "after" {
+		t.Fatalf("notification after resuming = %q, want %q", got[0], "after")
+	}
+}
+
 func TestStreamableServerDisconnect(t *testing.T) {
 	server := NewServer(testImpl, nil)
 

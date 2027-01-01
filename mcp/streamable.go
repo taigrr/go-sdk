@@ -1161,11 +1161,15 @@ func (s *stream) close(reconnectAfter time.Duration) {
 	s.done = nil
 }
 
-// release releases the stream from its HTTP request, allowing it to be
-// claimed by another request (e.g., for resumption).
-func (s *stream) release() {
+// release releases the stream from the HTTP request writing to w, allowing it
+// to be claimed by another request (e.g., for resumption). It does nothing if
+// another request has taken the stream over since.
+func (s *stream) release(w http.ResponseWriter) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.w != w {
+		return
+	}
 	s.w = nil
 	s.done = nil // may already be nil, if the stream is done or closed
 	s.lastWrite = time.Time{}
@@ -1198,14 +1202,14 @@ func (s *stream) startKeepAliveLocked(ctx context.Context, interval time.Duratio
 		committed = make(chan struct{})
 		s.committed = committed
 	}
-	go s.keepAlive(ctx, interval, committed)
+	go s.keepAlive(ctx, s.w, interval, committed)
 }
 
 // keepAlive writes an SSE comment to the stream whenever it has been idle for
 // interval, until ctx is done or the stream is released or closed. A failed
 // write closes the stream, releasing the hanging request so that a dead peer
 // is noticed within one interval.
-func (s *stream) keepAlive(ctx context.Context, interval time.Duration, committed chan struct{}) {
+func (s *stream) keepAlive(ctx context.Context, w http.ResponseWriter, interval time.Duration, committed chan struct{}) {
 	if committed != nil {
 		select {
 		case <-ctx.Done():
@@ -1227,7 +1231,7 @@ func (s *stream) keepAlive(ctx context.Context, interval time.Duration, committe
 			return
 		}
 		s.mu.Lock()
-		if s.done == nil {
+		if s.done == nil || s.w != w {
 			s.mu.Unlock()
 			return
 		}
@@ -1484,7 +1488,7 @@ func (c *streamableServerConn) serveGET(w http.ResponseWriter, req *http.Request
 	if stream == nil {
 		return
 	}
-	defer stream.release()
+	defer stream.release(w)
 	c.hangResponse(ctx, done)
 }
 
@@ -1551,10 +1555,19 @@ func (c *streamableServerConn) acquireStream(ctx context.Context, w http.Respons
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Check that this stream wasn't claimed by another request.
+	// Check that this stream wasn't claimed by another request. If a
+	// request's stream is still claimed, the client has most likely lost that
+	// connection before the server noticed, and is resuming the stream. Take
+	// it over: release the other request, and deliver to this one from now on.
 	if !tempStream && s.w != nil {
-		http.Error(w, "stream ID conflicts with ongoing stream", http.StatusConflict)
-		return nil, nil
+		if s.id == "" {
+			http.Error(w, "stream ID conflicts with ongoing stream", http.StatusConflict)
+			return nil, nil
+		}
+		if s.done != nil {
+			close(s.done)
+			s.done = nil
+		}
 	}
 
 	// Collect events to replay. Collect them all before writing, so that we
@@ -1633,6 +1646,8 @@ func (c *streamableServerConn) acquireStream(ctx context.Context, w http.Respons
 	// unlocked, allowing the connection to write new events.
 	s.w = w
 	s.done = make(chan struct{})
+	s.lastWrite = time.Time{}
+	s.committed = nil
 	s.lastIdx = lastIdx
 	s.protocolVersion = protocolVersion
 	return s, s.done
@@ -1960,7 +1975,7 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 
 	// TODO(rfindley): if we have no event store, we should really cancel all
 	// remaining requests here, since the client will never get the results.
-	defer stream.release()
+	defer stream.release(w)
 
 	if !useSSE {
 		// JSON mode: collect messages in pendingJSONMessages until done.
