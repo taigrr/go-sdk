@@ -1366,7 +1366,9 @@ func (s *stream) deliverLocked(data []byte, eventID string, responseTo jsonrpc.I
 		}
 	} else {
 		// SSE mode: write event to response writer.
-		s.lastIdx++
+		if eventID != "" {
+			s.lastIdx++
+		}
 		if _, err := writeEvent(s.w, Event{Name: "message", Data: data, ID: eventID}); err != nil {
 			return done, err
 		}
@@ -1981,11 +1983,12 @@ func (c *streamableServerConn) servePOST(w http.ResponseWriter, req *http.Reques
 			// align.
 			if err := c.eventStore.Append(req.Context(), c.sessionID, stream.id, nil); err != nil {
 				c.logger.Warn(fmt.Sprintf("Storing priming event: %v", err))
-			}
-			stream.lastIdx++
-			e := Event{Name: "prime", ID: formatEventID(stream.id, stream.lastIdx)}
-			if _, err := writeEvent(w, e); err != nil {
-				c.logger.Warn(fmt.Sprintf("Writing priming event: %v", err))
+			} else {
+				stream.lastIdx++
+				e := Event{Name: "prime", ID: formatEventID(stream.id, stream.lastIdx)}
+				if _, err := writeEvent(w, e); err != nil {
+					c.logger.Warn(fmt.Sprintf("Writing priming event: %v", err))
+				}
 			}
 		}
 		if c.streamKeepAlive > 0 {
@@ -2169,18 +2172,22 @@ func (c *streamableServerConn) Write(ctx context.Context, msg jsonrpc.Message) e
 	delivered := false
 	var errs []error
 	protocolVersion := s.protocolVersion
+	stored := false
 	if c.eventStore != nil && protocolVersion < protocolVersion20260728 {
 		if err := c.eventStore.Append(ctx, c.sessionID, s.id, data); err != nil {
 			errs = append(errs, err)
 		} else {
 			delivered = true
+			stored = true
 		}
 	}
 
 	// Compute eventID for SSE streams with event store.
 	// Use s.lastIdx + 1 because deliverLocked increments before writing.
+	// An event that is not in the store gets no ID, so that the IDs of later
+	// events still match their index in the store.
 	var eventID string
-	if c.eventStore != nil && protocolVersion < protocolVersion20260728 {
+	if stored {
 		eventID = formatEventID(s.id, s.lastIdx+1)
 	}
 
