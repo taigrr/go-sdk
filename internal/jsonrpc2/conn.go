@@ -531,10 +531,19 @@ func (c *Connection) wait(fromWait bool) error {
 // receive responses) will continue to be passed to the Preempter, but calls
 // with IDs will receive immediate responses with ErrConnClosing, and no new
 // requests (not even notifications!) will be enqueued to the Handler.
+//
+// Outgoing calls that are still awaiting a response are retired with
+// ErrConnClosing, since the peer may never answer them.
 func (c *Connection) Close() error {
 	// Stop handling new requests, and interrupt the reader (by closing the
 	// connection) as soon as the active requests finish.
-	c.updateInFlight(func(s *inFlightState) { s.connClosing = true })
+	c.updateInFlight(func(s *inFlightState) {
+		s.connClosing = true
+		for id, ac := range s.outgoingCalls {
+			ac.retire(&Response{ID: id, Error: ErrConnClosing})
+		}
+		s.outgoingCalls = nil
+	})
 	return c.wait(false)
 }
 

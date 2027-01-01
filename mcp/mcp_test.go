@@ -4759,6 +4759,45 @@ func TestServerSessionCloseWithActiveListen(t *testing.T) {
 	}
 }
 
+func TestClientSessionCloseWithUnansweredCall(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	cs, _, _ := basicConnection(t, func(s *Server) {
+		AddTool(s, &Tool{Name: "hang"}, func(ctx context.Context, req *CallToolRequest, args any) (*CallToolResult, any, error) {
+			close(entered)
+			<-release
+			return &CallToolResult{}, nil, nil
+		})
+	})
+
+	callErr := make(chan error, 1)
+	go func() {
+		_, err := cs.CallTool(context.Background(), &CallToolParams{Name: "hang"})
+		callErr <- err
+	}()
+	<-entered
+
+	closed := make(chan struct{})
+	go func() {
+		cs.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ClientSession.Close did not return while a call was unanswered")
+	}
+	select {
+	case err := <-callErr:
+		if !errors.Is(err, ErrConnectionClosed) {
+			t.Errorf("CallTool error = %v, want %v", err, ErrConnectionClosed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool did not return after ClientSession.Close")
+	}
+}
+
 // listenIDsCount reports how many request IDs are currently recorded in the
 // session's listenIDs set.
 func listenIDsCount(ss *ServerSession) int {
